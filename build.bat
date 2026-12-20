@@ -35,7 +35,7 @@ goto args
 pushd "%~dp0"
 
 set "VSDIR=C:\Program Files\Microsoft Visual Studio\18\Community"
-set "MSVC=%VSDIR%\VC\Tools\MSVC\14.51.36231"
+set "MSVC=%VSDIR%\VC\Tools\MSVC\14.52.37025"
 set "SDK=C:\Program Files (x86)\Windows Kits\10"
 set "SDKVER=10.0.28000.0"
 
@@ -50,12 +50,14 @@ if not exist "%MSVC%\bin" (
   echo [!] 找不到 MSVC 工具集: %MSVC%
   echo     请确认已安装 Visual Studio 2026（工作负载：使用 C++ 的桌面开发）
   echo     若装在别处，请修改本脚本顶部的 VSDIR / MSVC 两行。
-  popd ^& exit /b 1
+  popd
+  exit /b 1
 )
 if not exist "%SDK%\Include\%SDKVER%" (
   echo [!] 找不到 Windows SDK %SDKVER%
   echo     请安装对应 SDK，或把本脚本顶部的 SDKVER 改成已安装的版本。
-  popd ^& exit /b 1
+  popd
+  exit /b 1
 )
 
 rem ---------- 按平台/配置拼环境 ----------
@@ -107,26 +109,28 @@ echo [*] 编译资源 ...
     /i res res\app.rc
 if errorlevel 1 (
   echo [!] 资源编译失败
-  popd ^& exit /b 1
+  popd
+  exit /b 1
 )
 
 rem ---------- 2. 编译 + 链接 ----------
 echo [*] 编译 ZYWFileManager (%MACH%) ...
 cl /nologo /std:c++17 /utf-8 /EHsc /W3 %RTFLAG% %EXTRA% ^
    /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0600 ^
-   src\main.cpp src\files.cpp src\util.cpp ^
+   src\main.cpp src\files.cpp src\util.cpp src\fm_ext.cpp src\fm_shellmenu.cpp ^
    /Fo"%OBJDIR%\\" ^
    "%OBJDIR%\app.res" ^
    /Fe:"%OUTDIR%\%EXENAME%" ^
    user32.lib gdi32.lib comctl32.lib shell32.lib shlwapi.lib ole32.lib ^
-   advapi32.lib oleaut32.lib comdlg32.lib windowscodecs.lib uuid.lib ^
+   advapi32.lib oleaut32.lib comdlg32.lib windowscodecs.lib uuid.lib msimg32.lib ^
    /link /SUBSYSTEM:WINDOWS /MACHINE:%MACH% /OPT:REF /OPT:ICF
 
 set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" (
   echo [!] 编译失败（退出码 %RC%）
-  popd ^& exit /b %RC%
+  popd
+  exit /b %RC%
 )
 
 for %%A in ("%OUTDIR%\%EXENAME%") do set "FSIZE=%%~zA"

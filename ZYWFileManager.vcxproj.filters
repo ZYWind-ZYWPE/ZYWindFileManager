@@ -25,6 +25,12 @@
     <ClCompile Include="src\util.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="src\fm_ext.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="src\fm_shellmenu.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
   </ItemGroup>
 
   <ItemGroup>
@@ -32,6 +38,15 @@
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="src\theme.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\zywfm_ext.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\fm_ext.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\fm_shellmenu.h">
       <Filter>头文件</Filter>
     </ClInclude>
   </ItemGroup>

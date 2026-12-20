@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-> Made by ZhuYing QingFeng (竹影清风) · A FirTeam product | Version 1.0.0.4 (`APP_VERSTR`)
+> Made by ZhuYing QingFeng (竹影清风) · A FirTeam product | Version 1.0.0.5 (`APP_VERSTR`)
 
 A **file manager built for WinPE**. WinPE ships without `explorer.exe`; this program is the file-management part of that shell: open folders, copy/cut/paste, rename, delete, check disk space — all done here.
 
@@ -44,13 +44,20 @@ Imitates the Win10 Explorer home: a "Devices and drives" group title over a tile
 - Directories **always sort first**; sizes use 3 significant digits (Win10 habit: `34.5 GB`, `256 MB`)
 - Type text comes from the Shell description (`SHGetFileInfoW`'s `szTypeName`)
 - Multi-select: Ctrl-click, Shift-range; arrow keys move with an anchor; custom-drawn scrollbar (click track to page, drag the thumb, wheel scrolls)
+- **Rubber-band selection (marquee)**: hold the left button and drag anywhere in the list to pull a translucent selection box; hit items light up as selected in real time. **Ctrl + drag** adds to the existing selection, **Esc** cancels and restores the previous selection, and dragging past the top / bottom edge auto-scrolls. Details view tests row intersection, home tile grid tests tile intersection
 
 ### Operations
 - Double-click opens: directories enter, files open via the Shell
 - Copy / cut / paste / delete / delete permanently / rename / new folder / properties, all through `SHFileOperationW`
 - **Recycle-bin detection before delete**: if the target volume has no `$Recycle.Bin` (common on WinPE, the X: drive, or FAT partitions) it falls back to a permanent delete and the confirmation says plainly "there is no Recycle Bin here — deletion cannot be undone"
 - New folder / rename use the custom-drawn `ZywInputBox` (modal, Enter to confirm, ESC to cancel, filters `\ / : * ? " < > |`, auto-numbered duplicates)
-- Context menu: Open / Open with Notepad / Copy / Cut / Paste / Rename / Delete / Delete permanently / **New ▸ (Folder / Text Document)** / Refresh / Select all / Properties
+- **Context menu = the native Windows Shell menu** (`src\fm_shellmenu.cpp`, an `IContextMenu2` / `IContextMenu3` host):
+  - One or more selected files / folders: `IShellFolder::GetUIObjectOf(IID_IContextMenu)`, identical to Explorer (Open / Open with / Send to / Cut / Copy / Create shortcut / Delete / Rename / Properties, plus every registered Shell extension — 7-Zip, WinRAR, AV scanners… — and static registry verbs)
+  - Empty folder background: `IShellFolder::CreateViewObject(IID_IContextMenu)` (View / Sort by / Group by / Refresh / Paste / New / Undo…)
+  - A drive selected on "This PC": the same `GetUIObjectOf` path via the drive root (`C:\`)
+  - `CMF_NORMAL | CMF_EXPLORE` (Shift + right-click adds `CMF_EXTENDEDVERBS`); `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` are forwarded to the Shell so cascading submenus and owner-drawn items render properly
+  - The native "Rename" verb does not work in a custom host, so it is routed to the built-in `FmRename` input box
+- **External extension interface**: drop a DLL into `<exe folder>\extensions\` and it appends its own items to the **end** of the native context menu (separator added automatically) — see "External extension interface" below
 
 ### Keyboard shortcuts
 
@@ -62,6 +69,21 @@ Imitates the Win10 Explorer home: a "Devices and drives" group title over a tile
 | `F2` / `F5` | Rename / refresh |
 | `Ctrl+A` `Ctrl+C` `Ctrl+X` `Ctrl+V` | Select all / copy / cut / paste |
 | `↑` `↓` | Move selection (combine with Ctrl / Shift) |
+
+### External extension interface (context menu)
+
+Public header `src\zywfm_ext.h` (plain C ABI; only POD structs cross the boundary, so C and C++ extensions both work):
+
+| Export | Required | Purpose |
+|---|---|---|
+| `ZywFmExtGetMenu(ctx, builder)` | Yes | Called before the context menu pops up; the extension adds items via `builder->addItem` / `addSeparator` |
+| `ZywFmExtInvoke(ctx, verb)` | No | Called first when an extension item is clicked; return `TRUE` if handled, and the host will not run `commandLine` |
+
+- Context `ZywFmExtContext`: `target` (`BACKGROUND` empty area / `ITEMS` selected items / `DRIVES` drives), `currentDir`, `paths` (full paths of the selected items)
+- Item `ZywFmExtItem`: `label` / `verb` / `iconPath` + `iconIndex` (optional icon) / `flags` (default, disabled, checked, radio-check) / `commandLine`
+- `commandLine` template: `%1` = full path of a selected item (run once per item when multi-selected), `%d` = current folder
+- The host scans `extensions\*.dll` on the first context menu (sorted by file name, loaded lazily); load failures / missing exports / callback exceptions are only logged and skipped
+- Full example in `examples\ext_demo\` (background "Open command prompt here", items "Copy full path" via callback + "Open with Notepad" via command line, drives "Open this drive in command prompt"); run `examples\ext_demo\build.bat`, then copy `ext_demo.dll` into `extensions\`
 
 ---
 
@@ -103,11 +125,16 @@ The built-in library covers 15 common file classes; anything else (`.docx` / `.p
 ZYWFileManager.sln / .vcxproj / .filters   VS2026 project (x64 / Win32, Debug / Release)
 build.bat                                  command-line build script
 src\
-  main.cpp      Entry: WinMain, command line, logging
-  files.cpp     Body: window / drawing / navigation / list / menus / icons / custom input box
-  util.cpp      DPI, font selection, path & process helpers
-  zywpe.h       Shared declarations (trimmed from ZYWPECore)
-  theme.h       Color & metric constants (mirrors the iced "ZhuYing QingFeng PE Tool Collection")
+  main.cpp        Entry: WinMain, command line, logging
+  files.cpp       Body: window / drawing / navigation / list / marquee / context-menu entry / icons / custom input box
+  fm_shellmenu.cpp / .h  Native Windows Shell context-menu host (IContextMenu2/3)
+  fm_ext.cpp / .h        Extension host (loads extensions\*.dll, appends items, dispatches clicks)
+  util.cpp        DPI, font selection, path & process helpers
+  zywpe.h         Shared declarations (trimmed from ZYWPECore)
+  theme.h         Color & metric constants (mirrors the iced "ZhuYing QingFeng PE Tool Collection")
+  zywfm_ext.h     **Public external extension interface header** (for extension DLL authors)
+examples\
+  ext_demo\       Example extension (ext_demo.cpp + build.bat)
 res\
   app.rc        Version-info resource
   app.manifest  DPI awareness / common-controls manifest
@@ -120,7 +147,7 @@ winico\
 
 ## 4. Building
 
-Environment: Visual Studio 2026 (MSVC 14.51 toolset) + Windows SDK 10.0.28000 (paths live in `VSDIR / MSVC / SDK / SDKVER` at the top of `build.bat` — adjust those four lines if installed elsewhere).
+Environment: Visual Studio 2026 (MSVC 14.52 toolset) + Windows SDK 10.0.28000 (paths live in `VSDIR / MSVC / SDK / SDKVER` at the top of `build.bat` — adjust those four lines if installed elsewhere).
 
 ```bat
 build.bat              :: Release x64 (default)
@@ -137,11 +164,11 @@ Equivalent command without the script:
 rc /nologo /fo build\obj\x64\Release\app.res /i res res\app.rc
 cl /nologo /std:c++17 /utf-8 /EHsc /W3 /MT /O2 /GF /Gy /DNDEBUG ^
    /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0600 ^
-   src\main.cpp src\files.cpp src\util.cpp ^
+   src\main.cpp src\files.cpp src\util.cpp src\fm_ext.cpp src\fm_shellmenu.cpp ^
    /Fo"build\obj\x64\Release\\" build\obj\x64\Release\app.res ^
    /Fe:"bin\x64\Release\竹影清风PE文件资源管理器.exe" ^
    user32.lib gdi32.lib comctl32.lib shell32.lib shlwapi.lib ole32.lib ^
-   advapi32.lib oleaut32.lib comdlg32.lib windowscodecs.lib uuid.lib ^
+   advapi32.lib oleaut32.lib comdlg32.lib windowscodecs.lib uuid.lib msimg32.lib ^
    /link /SUBSYSTEM:WINDOWS /MACHINE:X64 /OPT:REF /OPT:ICF
 ```
 
@@ -170,6 +197,8 @@ Log file: `%TEMP%\ZYWFileManager.log` (UTF-8 with BOM, appended). It records the
 
 **Deployment**: `zywico.dll` must sit in the same folder as the exe, or every file icon will be blank.
 
+**Extensions**: put extension DLLs into the `extensions\` folder next to the exe (e.g. `extensions\ext_demo.dll`) and reopen the context menu to see their items.
+
 ---
 
 ## 6. Known issues → fixed (2026-10-24)
@@ -182,13 +211,23 @@ A full `/W4 /analyze` static check once listed 5 confirmed bugs; **all are fixed
 | 2 | Typing a folder path reported "not found" | `FmGo` now uses `GetFileAttributesW` directly: directory → navigate, file → Shell-open; also supports paths relative to the current folder and auto-appends `\` to `C:` |
 | 3 | Home-page scrollbar drag was dead | The `WM_MOUSEMOVE` drag branch now uses `FmScrollDims` + `sbTop`, matching `WM_LBUTTONDOWN` |
 | 4 | Blank pane after shrinking the window | `WM_SIZE` clamps `w->top` against the new `n/vis` |
-| 5 | Drives could be deleted / copied / cut on the home page | `FmCopyToClip` / `FmDelete` / `FmRename` / `FmRunOnSel` all filter by `isDrive`; the context menu grays Copy / Cut / Delete / Rename for drives, keeping Open / Properties |
+| 5 | Drives could be deleted / copied / cut on the home page | `FmCopyToClip` / `FmDelete` / `FmRename` all filter by `isDrive` (the context menu is now the native Shell menu, where the Shell decides which verbs a drive gets) |
 
 The remainder are warning-only findings with no functional impact (unused parameters, variable shadowing, dead `FmToolY`, BOM constant casts).
 
 ---
 
-## 7. Credits
+## 7. Changelog
+
+### 1.0.0.5
+- **Rubber-band selection (marquee)**: hold the left button and drag in the list to pull a translucent box that selects hit items live; Ctrl + drag adds to the selection; dragging past an edge auto-scrolls; Esc cancels and restores the previous selection
+- **Native context menu**: switched to the real Windows Shell menu (`IContextMenu2/3`), identical to Explorer for files / multi-selection / folder background / drives; the old built-in context-menu code has been removed entirely
+- **External extension interface**: DLLs in `extensions\*.dll` can append items to the context menu (`src\zywfm_ext.h`, example in `examples\ext_demo`)
+- New sources `fm_shellmenu.cpp` / `fm_ext.cpp`, link `msimg32.lib` (`AlphaBlend` for the translucent marquee fill); build toolset moved to MSVC 14.52; `build.bat` fixed its `popd` handling that printed success even when the build failed
+
+---
+
+## 8. Credits
 
 Made by ZhuYing QingFeng (竹影清风) · A FirTeam product (always shown at the bottom-left of the status bar).
 

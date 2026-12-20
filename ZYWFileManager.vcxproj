@@ -86,7 +86,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <!-- 静态运行库，WinPE 里没有 VC 运行库也能跑 -->
-      <AdditionalDependencies>user32.lib;gdi32.lib;comctl32.lib;shell32.lib;shlwapi.lib;ole32.lib;advapi32.lib;oleaut32.lib;comdlg32.lib;windowscodecs.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>user32.lib;gdi32.lib;comctl32.lib;shell32.lib;shlwapi.lib;ole32.lib;advapi32.lib;oleaut32.lib;comdlg32.lib;windowscodecs.lib;uuid.lib;msimg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalOptions>/OPT:REF /OPT:ICF %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <ResourceCompile>
@@ -133,10 +133,15 @@
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\files.cpp" />
     <ClCompile Include="src\util.cpp" />
+    <ClCompile Include="src\fm_ext.cpp" />
+    <ClCompile Include="src\fm_shellmenu.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\zywpe.h" />
     <ClInclude Include="src\theme.h" />
+    <ClInclude Include="src\zywfm_ext.h" />
+    <ClInclude Include="src\fm_ext.h" />
+    <ClInclude Include="src\fm_shellmenu.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="res\app.rc" />

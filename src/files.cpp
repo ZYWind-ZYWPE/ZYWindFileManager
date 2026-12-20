@@ -24,9 +24,13 @@
  ******************************************************************************/
 #include "zywpe.h"
 #include "theme.h"
+#include "fm_ext.h"
+#include "fm_shellmenu.h"
 #include <shellapi.h>
 #include <algorithm>
 #include <map>
+
+#pragma comment(lib, "msimg32.lib")   /* AlphaBlend：框选矩形的半透明蓝底 */
 
 /* ============================ 尺寸 ============================ */
 /* 全部按 96 DPI 的「逻辑像素」书写，S() 换算成当前 DPI 的物理像素。
@@ -53,6 +57,9 @@ enum { FB_BACK = 0, FB_FWD, FB_UP, FB_REFRESH, FB_NEWDIR, FB_COUNT };
 
 /* 排序方式 */
 enum { SORT_NAME = 0, SORT_SIZE, SORT_TYPE, SORT_DATE };
+
+/* 窗口定时器：框选拖到内容区上下边缘时的自动滚动 */
+#define FM_TMR_MARQ  1
 
 /* 前置声明：自绘输入框（定义见文件末尾） */
 int ZywInputBox(HWND owner, const wchar_t* title, const wchar_t* prompt, std::wstring& value);
@@ -90,6 +97,14 @@ struct FmWin {
     int          dragY0, dragTop0;
     int          sortBy;
     bool         sortAsc;
+
+    /* ---- 框选（橡皮筋多选） ---- */
+    bool         marqPending;           /* 左键已按下，位移还没超过拖动阈值 */
+    bool         marq;                  /* 正在框选（已超过阈值，已 SetCapture） */
+    POINT        marqDown;              /* 框选起点（客户区坐标） */
+    POINT        marqCur;               /* 当前点（客户区坐标，可越出窗口） */
+    int          marqScroll;            /* 贴边自动滚动：-1 上 / 0 不动 / +1 下 */
+    std::vector<char> marqBase;         /* 框选开始前的选中状态（Ctrl 加选时保留） */
 };
 
 static std::vector<FmWin*> g_fms;
@@ -503,6 +518,13 @@ static void LoadDir(FmWin* w)
     w->hover = -1;
     w->anchor = -1;
 
+    /* 重新载入（导航 / 刷新 / 文件操作后）时放弃进行中的框选，避免残留选框 */
+    if (w->marq || w->marqPending) KillTimer(w->hwnd, FM_TMR_MARQ);
+    w->marq = false;
+    w->marqPending = false;
+    w->marqScroll = 0;
+    w->marqBase.clear();
+
     if (w->path.empty()) {                            /* 此电脑 */
         DWORD drives = GetLogicalDrives();
         for (int i = 0; i < 26; i++) {
@@ -707,6 +729,107 @@ static int FmTileAt(HWND h, FmWin* w, int x, int y)
     int idx = row * g.cols + col;
     if (idx >= (int)w->items.size()) return -1;
     return idx;
+}
+
+/* ==================== 框选（橡皮筋多选） ==================== */
+/*  与 Windows 资源管理器一致：
+ *    · 在文件行 / 磁贴（或空白处）按下左键并拖动超过系统拖动阈值 → 出现
+ *      半透明蓝色选框，选框碰到的条目被选中；松开即确定；
+ *    · 按住 Ctrl 拖动 = 在已有选中项基础上「加选」（原选中项保留）；
+ *    · 不带 Ctrl 在空白处按下 = 先清空原选中；从某一项上直接拖出 = 以选框为准；
+ *    · 拖到内容区上下边缘之外时自动滚动（定时器 40ms 滚一行），可继续往上/下框选；
+ *    · 标题栏 / 工具栏 / 侧栏 / 列头 / 滚动条 / 状态栏 按下不会进入框选。 */
+
+/* 框选矩形：按下点与当前点围成的矩形，裁剪到内容区（不含侧栏、列头、滚动条、状态栏） */
+static RECT FmMarqRect(FmWin* w)
+{
+    int x1 = w->marqDown.x, y1 = w->marqDown.y;
+    int x2 = w->marqCur.x,  y2 = w->marqCur.y;
+    if (x1 > x2) { int t = x1; x1 = x2; x2 = t; }
+    if (y1 > y2) { int t = y1; y1 = y2; y2 = t; }
+
+    RECT cr; GetClientRect(w->hwnd, &cr);
+    int top = FmPcView(w) ? (FM_TITLE_H + FM_TOOL_H) : FmListTop();
+    int statTop = FmStatusTop(w->hwnd);
+    int left = FM_LEFTW + 1;
+    int right = cr.right - (FmNeedScroll(w) ? FM_SB_W : 0);
+
+    RECT r = { x1, y1, x2, y2 };
+    if (r.left < left) r.left = left;
+    if (r.right > right) r.right = right;
+    if (r.top < top) r.top = top;
+    if (r.bottom > statTop) r.bottom = statTop;
+    return r;
+}
+
+/* 按当前选框重新计算选中状态：sel[i] = marqBase[i] || 条目与选框相交 */
+static void FmMarqApply(FmWin* w)
+{
+    RECT r = FmMarqRect(w);
+    const int n = (int)w->items.size();
+    if ((int)w->sel.size() != n) return;
+    if (w->marqBase.size() != w->sel.size()) w->marqBase.assign(w->sel.size(), 0);
+    if (r.right <= r.left || r.bottom <= r.top) return;   /* 选框完全在内容区外：保持原样 */
+
+    int firstSel = -1;
+    if (FmPcView(w)) {
+        FmGridMetrics g = FmGridMetricsOf(w->hwnd, w, FmNeedScroll(w));
+        for (int i = 0; i < n; i++) {
+            int row = i / g.cols, col = i % g.cols;
+            int vr = row - w->top;
+            bool in = false;
+            if (vr >= 0 && vr < g.rowsVis) {
+                int x = g.x0 + col * g.colSpan;
+                int y = g.y0 + vr * g.rowSpan;
+                RECT tr = { x, y, x + g.tileW, y + g.tileH };
+                RECT isect;
+                in = IntersectRect(&isect, &tr, &r) != FALSE;
+            }
+            w->sel[i] = (w->marqBase[i] || in) ? 1 : 0;
+            if (in && firstSel < 0) firstSel = i;
+        }
+    } else {
+        int vis = FmRowsVisible(w->hwnd);
+        int listTop = FmListTop();
+        for (int i = 0; i < n; i++) {
+            int vi = i - w->top;
+            bool in = false;
+            if (vi >= 0 && vi < vis) {
+                int y = listTop + vi * FM_ROW_H;
+                /* 详情视图的一行贯穿整个内容区宽度，所以只需纵向有交集 */
+                in = (y < r.bottom && y + FM_ROW_H > r.top);
+            }
+            w->sel[i] = (w->marqBase[i] || in) ? 1 : 0;
+            if (in && firstSel < 0) firstSel = i;
+        }
+    }
+    if (firstSel >= 0) w->anchor = firstSel;
+}
+
+/* 左键在内容区按下：记录框选起点（单击选中已由调用方完成）。
+ * Ctrl 未按下 → marqBase 清空，框选结果「替换」原选中；
+ * Ctrl 按下   → marqBase 保留当前选中，框选结果「加选」。 */
+static void FmMarqBegin(FmWin* w, int x, int y)
+{
+    w->marqPending = true;
+    w->marq = false;
+    w->marqDown.x = x; w->marqDown.y = y;
+    w->marqCur = w->marqDown;
+    w->marqScroll = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000)
+        w->marqBase.assign(w->sel.begin(), w->sel.end());
+    else
+        w->marqBase.assign(w->sel.size(), 0);
+}
+
+/* 取消 / 结束框选状态（不动当前选中结果） */
+static void FmMarqStop(FmWin* w, bool release)
+{
+    if (w->marq || w->marqPending) KillTimer(w->hwnd, FM_TMR_MARQ);
+    w->marq = false;
+    w->marqPending = false;
+    w->marqScroll = 0;
+    if (release && GetCapture() == w->hwnd) ReleaseCapture();
 }
 
 /* 选中项 idx 滚动到可见范围（两种视图各自处理 top 语义） */
@@ -1222,6 +1345,34 @@ static void FmPaint(FmWin* w, HDC hdc)
                   DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
     }
 
+    /* ---- 框选矩形：半透明蓝底 + 1px 实线边（观感对齐 Windows 资源管理器） ---- */
+    if (w->marq) {
+        RECT mr = FmMarqRect(w);
+        int mw = mr.right - mr.left, mh = mr.bottom - mr.top;
+        if (mw > 0 && mh > 0) {
+            HDC mdc = CreateCompatibleDC(mem);
+            HBITMAP mb = CreateCompatibleBitmap(mem, mw, mh);
+            HGDIOBJ mo = SelectObject(mdc, mb);
+            RECT fr = { 0, 0, mw, mh };
+            HBRUSH fb = CreateSolidBrush(T_ACCENT);
+            FillRect(mdc, &fr, fb);
+            DeleteObject(fb);
+            BLENDFUNCTION bf = { AC_SRC_OVER, 0, 0x38, 0 };   /* 约 22% 不透明的强调蓝 */
+            AlphaBlend(mem, mr.left, mr.top, mw, mh, mdc, 0, 0, mw, mh, bf);
+            SelectObject(mdc, mo);
+            DeleteObject(mb);
+            DeleteDC(mdc);
+
+            HPEN mp = CreatePen(PS_SOLID, 1, T_ACCENT);
+            HPEN mop = (HPEN)SelectObject(mem, mp);
+            HBRUSH onb = (HBRUSH)SelectObject(mem, GetStockObject(NULL_BRUSH));
+            Rectangle(mem, mr.left, mr.top, mr.right, mr.bottom);
+            SelectObject(mem, onb);
+            SelectObject(mem, mop);
+            DeleteObject(mp);
+        }
+    }
+
     /* 外边框 */
     HPEN p = CreatePen(PS_SOLID, 1, T_LINE_STRONG);
     HPEN op = (HPEN)SelectObject(mem, p);
@@ -1311,22 +1462,6 @@ static void FmOpenItem(FmWin* w, int idx)
     const FmItem& it = w->items[idx];
     if (it.isDir) { FmNavigate(w, it.full, true); return; }
     RunCommand(L"\"" + it.full + L"\"");
-}
-
-static void FmRunOnSel(FmWin* w, const wchar_t* verb, const wchar_t* prog)
-{
-    int n = 0;
-    for (size_t i = 0; i < w->items.size(); i++) {
-        if (!w->sel[i] || w->items[i].isDrive) continue;   /* BUG-5：跳过驱动器 */
-        n++;
-        std::wstring cmd;
-        if (prog) cmd = L"\"" + std::wstring(prog) + L"\" \"" + w->items[i].full + L"\"";
-        else      cmd = L"\"" + w->items[i].full + L"\"";
-        (void)verb;
-        RunCommand(cmd);
-    }
-    if (n == 0) MessageBoxW(w->hwnd, L"\u8BF7\u5148\u9009\u4E2D\u6587\u4EF6\u3002", APP_TITLE,
-                            MB_OK | MB_ICONINFORMATION);
 }
 
 static void FmSelectAll(FmWin* w)
@@ -1526,64 +1661,95 @@ static void FmRename(FmWin* w)
     InvalidateRect(w->hwnd, NULL, FALSE);
 }
 
-static void FmProperties(FmWin* w)
+/* ============================ 右键菜单 ============================ */
+/*  菜单 = Windows 原生 Shell 右键菜单（fm_shellmenu.cpp，IContextMenu2/3，
+ *         与资源管理器完全一致）+ 外置扩展接口追加的菜单项（fm_ext.cpp，extensions\*.dll）。
+ *  命令 ID 分两段，互不冲突：原生 Shell 项 0x8000..0x8FFF / 外置扩展项 0x9000..0x9FFF。 */
+
+/* 在菜单里找「重命名 / Rename」项，返回它的命令 ID（找不到返回 0）。
+ * Shell 的重命名动词依赖 DefView 的原地编辑框，自定义宿主里点它往往没反应，
+ * 所以命中后改走本程序自己的重命名输入框（FmRename），保证可用。 */
+static UINT FindRenameCmdId(HMENU mn)
 {
-    for (size_t i = 0; i < w->items.size(); i++) {
-        if (!w->sel[i]) continue;
-        SHELLEXECUTEINFOW sei = { sizeof(sei) };
-        sei.fMask  = SEE_MASK_INVOKEIDLIST;
-        sei.hwnd   = w->hwnd;
-        sei.lpVerb = L"properties";
-        sei.lpFile = w->items[i].full.c_str();
-        sei.nShow  = SW_SHOW;
-        ShellExecuteExW(&sei);
-        break;
+    int n = GetMenuItemCount(mn);
+    for (int i = 0; i < n; i++) {
+        wchar_t buf[128] = { 0 };
+        if (GetMenuStringW(mn, i, buf, 128, MF_BYPOSITION) <= 0) continue;
+        std::wstring t;
+        for (const wchar_t* p = buf; *p; p++) {
+            if (*p == L'(' || *p == L'\t') break;        /* 去掉 (M) / 快捷键后缀 */
+            if (*p != L'&') t.push_back(*p);
+        }
+        t = TrimStr(t);
+        if (t == L"\u91CD\u547D\u540D" || _wcsicmp(t.c_str(), L"Rename") == 0) {
+            UINT id = GetMenuItemID(mn, i);
+            if (id != 0 && id != 0xFFFFFFFFu) return id;
+        }
     }
+    return 0;
 }
 
-/* ============================ 右键菜单 ============================ */
-enum {
-    CM_OPEN = 1, CM_OPEN_NP, CM_COPY, CM_CUT, CM_PASTE, CM_DEL, CM_REN,
-    CM_NEWDIR, CM_NEWTXT, CM_PROP, CM_REFRESH, CM_SELALL, CM_DELPERM
-};
-
-static void FmContextMenu(FmWin* w, int x, int y)
+/* 刷新当前目录但保留原有选中项（执行 Shell / 扩展命令回来用，避免选中被清掉） */
+static void FmReloadKeepSel(FmWin* w)
 {
-    bool hasSel = false;
-    /* hasOp = 选中的**非驱动器**项（BUG-5：复制/剪切/删除/重命名只对这些可用；
-     * 打开和属性对驱动器仍然有效） */
-    bool hasOp  = false;
+    std::vector<std::wstring> names;
+    for (size_t i = 0; i < w->sel.size() && i < w->items.size(); i++)
+        if (w->sel[i]) names.push_back(w->items[i].name);
+    LoadDir(w);
+    for (size_t i = 0; i < w->items.size(); i++)
+        for (size_t j = 0; j < names.size(); j++)
+            if (w->items[i].name == names[j]) { w->sel[i] = 1; break; }
+    FmSyncEdit(w);
+    InvalidateRect(w->hwnd, NULL, FALSE);
+}
+
+static void FmContextMenu(FmWin* w, int x, int y, bool onItem)
+{
+    std::vector<std::wstring> selPaths;
+    bool hasOp = false, hasDrive = false;
     for (size_t i = 0; i < w->sel.size() && i < w->items.size(); i++) {
         if (!w->sel[i]) continue;
-        hasSel = true;
-        if (!w->items[i].isDrive) hasOp = true;
+        selPaths.push_back(w->items[i].full);
+        if (w->items[i].isDrive) hasDrive = true; else hasOp = true;
     }
 
-    HMENU mn = CreatePopupMenu();
-    AppendMenuW(mn, MF_STRING | (hasSel ? 0 : MF_GRAYED), CM_OPEN, L"\u6253\u5F00(&O)");
-    AppendMenuW(mn, MF_STRING | (hasOp  ? 0 : MF_GRAYED), CM_OPEN_NP,
-                L"\u7528\u8BB0\u4E8B\u672C\u6253\u5F00(&N)");
-    AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mn, MF_STRING | (hasOp  ? 0 : MF_GRAYED), CM_COPY, L"\u590D\u5236(&C)");
-    AppendMenuW(mn, MF_STRING | (hasOp  ? 0 : MF_GRAYED), CM_CUT,  L"\u526A\u5207(&X)");
-    AppendMenuW(mn, MF_STRING | (g_clip.empty() || w->path.empty() ? MF_GRAYED : 0),
-                CM_PASTE, L"\u7C98\u8D34(&V)");
-    AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mn, MF_STRING | (hasOp  ? 0 : MF_GRAYED), CM_REN, L"\u91CD\u547D\u540D(&R)");
-    AppendMenuW(mn, MF_STRING | (hasOp  ? 0 : MF_GRAYED), CM_DEL, L"\u5220\u9664(&D)");
-    AppendMenuW(mn, MF_STRING | (hasOp  ? 0 : MF_GRAYED), CM_DELPERM, L"\u5F7B\u5E95\u5220\u9664");
-    AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
-    /* 「新建」组合框（仿资源管理器的级联子菜单）：首页「此电脑」不显示 */
-    if (!w->path.empty()) {
-        HMENU mNew = CreatePopupMenu();
-        AppendMenuW(mNew, MF_STRING, CM_NEWDIR, L"\u65B0\u5EFA\u6587\u4EF6\u5939(&F)");
-        AppendMenuW(mNew, MF_STRING, CM_NEWTXT, L"\u65B0\u5EFA\u6587\u672C\u6587\u6863(&T)");
-        AppendMenuW(mn, MF_POPUP, (UINT_PTR)mNew, L"\u65B0\u5EFA(&W)");
+    /* 外置扩展接口的上下文：右键在项上 → ITEMS / DRIVES；空白处 → BACKGROUND */
+    FmExtHostContext ectx;
+    ectx.hwndOwner  = w->hwnd;
+    ectx.currentDir = w->path;
+    if (onItem && !selPaths.empty()) {
+        ectx.target = (hasDrive && !hasOp) ? ZYW_FM_EXT_DRIVES : ZYW_FM_EXT_ITEMS;
+        ectx.paths  = selPaths;
+    } else {
+        ectx.target = ZYW_FM_EXT_BACKGROUND;
     }
-    AppendMenuW(mn, MF_STRING, CM_REFRESH, L"\u5237\u65B0(&E)");
-    AppendMenuW(mn, MF_STRING, CM_SELALL, L"\u5168\u9009(&A)");
-    AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(mn, MF_STRING | (hasSel ? 0 : MF_GRAYED), CM_PROP, L"\u5C5E\u6027(&P)");
+
+    const UINT kShellFirst = 0x8000, kShellLast = 0x8FFF;
+    const UINT kExtFirst   = 0x9000, kExtLast   = 0x9FFF;
+
+    HMENU mn = CreatePopupMenu();
+
+    /* 1) Windows 原生 Shell 菜单（与资源管理器一致） */
+    UINT shellFirst = 0, shellCount = 0;
+    bool native = false;
+    if (onItem ? !selPaths.empty() : !w->path.empty()) {
+        static const std::vector<std::wstring> kNoSel;
+        native = ShellMenu_Build(w->hwnd, w->path, onItem ? selPaths : kNoSel,
+                                 mn, kShellFirst, kShellLast, &shellFirst, &shellCount);
+    }
+
+    /* 2) 外置扩展项（非空菜单会自动带分隔线） */
+    std::vector<FmExtMenuItem> extItems;
+    FmExt_AppendMenu(mn, kExtFirst, kExtLast, ectx, extItems);
+
+    if (GetMenuItemCount(mn) <= 0) {
+        DestroyMenu(mn);
+        ShellMenu_End();
+        return;
+    }
+
+    /* 「重命名」改走本程序自己的输入框（Shell 动词在自定义宿主里不一定生效） */
+    UINT renameId = native ? FindRenameCmdId(mn) : 0;
 
     POINT pt = { x, y };
     ClientToScreen(w->hwnd, &pt);
@@ -1591,20 +1757,24 @@ static void FmContextMenu(FmWin* w, int x, int y)
                            pt.x, pt.y, 0, w->hwnd, NULL);
     DestroyMenu(mn);
 
-    switch (c) {
-    case CM_OPEN:    for (size_t i = 0; i < w->items.size(); i++) if (w->sel[i]) { FmOpenItem(w, (int)i); break; } break;
-    case CM_OPEN_NP: FmRunOnSel(w, L"open", (GetSysDir() + L"\\notepad.exe").c_str()); break;
-    case CM_COPY:    FmCopyToClip(w, false); break;
-    case CM_CUT:     FmCopyToClip(w, true);  break;
-    case CM_PASTE:   FmPaste(w); break;
-    case CM_DEL:     FmDelete(w, false); break;
-    case CM_DELPERM: FmDelete(w, true);  break;
-    case CM_REN:     FmRename(w); break;
-    case CM_NEWDIR:  FmCreateNew(w, true);  break;
-    case CM_NEWTXT:  FmCreateNew(w, false); break;
-    case CM_PROP:    FmProperties(w); break;
-    case CM_REFRESH: LoadDir(w); InvalidateRect(w->hwnd, NULL, FALSE); break;
-    case CM_SELALL:  FmSelectAll(w); break;
+    /* ---------- 原生 Shell 项 ---------- */
+    if (native && c >= (int)shellFirst && c < (int)(shellFirst + shellCount)) {
+        if (renameId != 0 && (UINT)c == renameId) {
+            ShellMenu_End();
+            FmRename(w);
+            return;
+        }
+        ShellMenu_TryInvoke(w->hwnd, c);
+        ShellMenu_End();
+        FmReloadKeepSel(w);          /* Shell 命令可能改名/删除/新建，回来刷新一次 */
+        return;
+    }
+    ShellMenu_End();
+
+    /* ---------- 外置扩展项 ---------- */
+    if (c >= (int)kExtFirst && c < (int)(kExtFirst + (int)extItems.size())) {
+        if (FmExt_Invoke(kExtFirst, extItems, (UINT)c, ectx))
+            FmReloadKeepSel(w);
     }
 }
 
@@ -1651,6 +1821,17 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (!w && m != WM_CREATE && m != WM_NCCREATE) return DefWindowProcW(h, m, wp, lp);
 
     switch (m) {
+    /* 原生 Shell 右键菜单的消息转发：IContextMenu2/3 需要这些消息才能画出
+     * 自绘项和级联子菜单（如「发送到 ▸」「打开方式」）。没有菜单打开时直接放行。 */
+    case WM_INITMENUPOPUP:
+    case WM_DRAWITEM:
+    case WM_MEASUREITEM:
+    case WM_MENUCHAR: {
+        LRESULT lr = 0;
+        if (ShellMenu_OnMenuMsg(m, wp, lp, &lr)) return lr;
+        break;
+    }
+
     case WM_NCCALCSIZE:
         return 0;                                    /* 客户区 = 整个窗口 */
 
@@ -1729,6 +1910,11 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         w->dragTop0    = 0;
         w->sortBy      = SORT_NAME;
         w->sortAsc     = true;
+        w->marqPending = false;
+        w->marq        = false;
+        w->marqDown.x  = 0; w->marqDown.y = 0;
+        w->marqCur.x   = 0; w->marqCur.y  = 0;
+        w->marqScroll  = 0;
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)w);
         g_fms.push_back(w);
 
@@ -1801,7 +1987,12 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         case VK_F2:     FmRename(w); break;
         case VK_F5:     LoadDir(w); InvalidateRect(h, NULL, FALSE); break;
         case VK_ESCAPE:
-            if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+            if (w->marq || w->marqPending) {
+                /* 框选途中按 Esc：取消框选，保留进入框选之前的选中状态 */
+                w->sel = w->marqBase;
+                FmMarqStop(w, true);
+                InvalidateRect(h, NULL, FALSE);
+            } else if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
             break;
         case 'A': if (GetKeyState(VK_CONTROL) & 0x8000) FmSelectAll(w); break;
         case 'C': if (GetKeyState(VK_CONTROL) & 0x8000) FmCopyToClip(w, false); break;
@@ -1839,6 +2030,38 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         RECT cr; GetClientRect(h, &cr);
         int statTop = FmStatusTop(h);
+
+        /* ---- 框选：按下后位移超过系统拖动阈值(约 4px)才真正进入框选 ---- */
+        if (w->marqPending || w->marq) {
+            w->marqCur.x = x; w->marqCur.y = y;
+            if (w->marqPending) {
+                int dx = x - w->marqDown.x, dy = y - w->marqDown.y;
+                if (dx < 0) dx = -dx;
+                if (dy < 0) dy = -dy;
+                int tx = GetSystemMetrics(SM_CXDRAG), ty = GetSystemMetrics(SM_CYDRAG);
+                if (tx <= 0) tx = 4;
+                if (ty <= 0) ty = 4;
+                if (dx <= tx && dy <= ty) return 0;      /* 还没到阈值：仍算单击 */
+                w->marqPending = false;
+                w->marq = true;
+                SetCapture(h);
+            }
+            /* 贴边自动滚动：鼠标拖出内容区上/下边缘 → 定时滚一行 */
+            {
+                int contentTop = FmPcView(w) ? (FM_TITLE_H + FM_TOOL_H) : FmListTop();
+                int dir = 0;
+                if (y < contentTop) dir = -1;
+                else if (y >= statTop) dir = 1;
+                if (dir != w->marqScroll) {
+                    w->marqScroll = dir;
+                    if (dir != 0) SetTimer(h, FM_TMR_MARQ, 40, NULL);
+                    else KillTimer(h, FM_TMR_MARQ);
+                }
+            }
+            FmMarqApply(w);
+            InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
 
         if (w->dragSb) {
             /* ★ BUG-3：这里原来是详情视图的算法（items.size() / FmRowsVisible /
@@ -2003,10 +2226,10 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             return 0;
         }
 
-        /* 列头排序（「此电脑」网格视图没有列头，跳过） */
+        /* 「此电脑」网格视图（没有列头） */
         if (FmPcView(w)) {
-            /* 网格区域：点击 = 选中磁贴 */
-            if (x > FM_LEFTW && y < statTop) {
+            /* 网格区域：点击 = 选中磁贴；按住拖动 = 框选磁贴 */
+            if (x > FM_LEFTW && y >= FM_TITLE_H + FM_TOOL_H && y < statTop) {
                 int i = FmTileAt(h, w, x, y);
                 if (i >= 0) {
                     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -2024,6 +2247,12 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                         w->sel[i] = 1;
                         w->anchor = i;
                     }
+                    FmMarqBegin(w, x, y);          /* 从磁贴上按下也能直接拖出框选 */
+                } else {
+                    /* 点空白：不带 Ctrl 清空选中；然后按拖动距离决定是框选还是单击 */
+                    if (!(GetKeyState(VK_CONTROL) & 0x8000))
+                        for (size_t j = 0; j < w->sel.size(); j++) w->sel[j] = 0;
+                    FmMarqBegin(w, x, y);
                 }
                 InvalidateRect(h, NULL, FALSE);
             }
@@ -2047,7 +2276,7 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             return 0;
         }
 
-        /* 文件行 */
+        /* 文件行：点击 = 选中；按住拖动 = 框选 */
         if (x > FM_LEFTW && y >= FmListTop() && y < statTop) {
             int i = w->top + (y - FmListTop()) / FM_ROW_H;
             if (i >= 0 && i < (int)w->items.size()) {
@@ -2066,16 +2295,61 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                     w->sel[i] = 1;
                     w->anchor = i;
                 }
-                InvalidateRect(h, NULL, FALSE);
+                FmMarqBegin(w, x, y);              /* 从文件行上按下也能直接拖出框选 */
+            } else {
+                /* 点空白：不带 Ctrl 清空选中；然后按拖动距离决定是框选还是单击 */
+                if (!(GetKeyState(VK_CONTROL) & 0x8000))
+                    for (size_t j = 0; j < w->sel.size(); j++) w->sel[j] = 0;
+                FmMarqBegin(w, x, y);
             }
+            InvalidateRect(h, NULL, FALSE);
             return 0;
         }
         return 0;
     }
 
     case WM_LBUTTONUP:
+        if (w->marq || w->marqPending) {
+            bool wasMarq = w->marq;
+            if (wasMarq) {
+                w->marqCur.x = GET_X_LPARAM(lp);
+                w->marqCur.y = GET_Y_LPARAM(lp);
+                FmMarqApply(w);                 /* 以松开点为准再结算一次 */
+            }
+            FmMarqStop(w, true);
+            if (wasMarq) InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
         if (w->dragSb) { w->dragSb = false; ReleaseCapture(); return 0; }
         return 0;
+
+    /* 捕获被抢走（弹窗/切窗口等）：放弃进行中的框选，避免状态卡死 */
+    case WM_CAPTURECHANGED:
+        if (w && (w->marq || w->marqPending) && (HWND)lp != h) {
+            /* 刚按下的那个单击选中结果保留，仅结束框选状态 */
+            FmMarqStop(w, false);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+
+    /* 框选贴边自动滚动：40ms 滚一行（详情视图 1 项 / 网格 1 行） */
+    case WM_TIMER:
+        if (wp == FM_TMR_MARQ && w && w->marq) {
+            int n, vis;
+            FmScrollDims(w, n, vis);
+            int maxTop = n - vis;
+            if (maxTop < 0) maxTop = 0;
+            int nt = w->top + w->marqScroll;
+            if (nt < 0) nt = 0;
+            if (nt > maxTop) nt = maxTop;
+            if (nt != w->top) {
+                w->top = nt;
+                FmMarqApply(w);
+                InvalidateRect(h, NULL, FALSE);
+            }
+            return 0;
+        }
+        break;
 
     case WM_LBUTTONDBLCLK: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
@@ -2092,18 +2366,23 @@ LRESULT CALLBACK Fm_WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_RBUTTONUP: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         RECT cr; GetClientRect(h, &cr);
+        bool onItem = false;
         if (x > FM_LEFTW && y >= (FmPcView(w) ? (FM_TITLE_H + FM_TOOL_H) : FmListTop())
             && y < FmStatusTop(h)) {
             int i = FmPcView(w) ? FmTileAt(h, w, x, y)
                                 : w->top + (y - FmListTop()) / FM_ROW_H;
-            if (i >= 0 && i < (int)w->items.size() && !w->sel[i]) {
-                for (size_t j = 0; j < w->sel.size(); j++) w->sel[j] = 0;
-                w->sel[i] = 1;
-                w->anchor = i;
-                InvalidateRect(h, NULL, FALSE);
+            if (i >= 0 && i < (int)w->items.size()) {
+                onItem = true;
+                if (!w->sel[i]) {
+                    for (size_t j = 0; j < w->sel.size(); j++) w->sel[j] = 0;
+                    w->sel[i] = 1;
+                    w->anchor = i;
+                    InvalidateRect(h, NULL, FALSE);
+                }
             }
         }
-        FmContextMenu(w, x, y);
+        /* 在项上右键 → 选中项的 Shell 菜单；空白处右键 → 文件夹背景 Shell 菜单 */
+        FmContextMenu(w, x, y, onItem);
         return 0;
     }
 

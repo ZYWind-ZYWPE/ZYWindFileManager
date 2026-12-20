@@ -37,3 +37,7 @@ winico/_trim/imageres.dll
 check/仓库信息_已填.png
 .workbuddy/
 check/shellico_frames.pkl
+
+# ── 示例扩展的本地编译产物 ──
+examples/ext_demo/*.dll
+examples/ext_demo/*.obj

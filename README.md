@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-> 竹影清风制作 · FirTeam 出品　|　版本 1.0.0.4（`APP_VERSTR`）
+> 竹影清风制作 · FirTeam 出品　|　版本 1.0.0.5（`APP_VERSTR`）
 
 一个**给 WinPE 用的文件资源管理器**。WinPE 里没有 `explorer.exe`，这个程序就是那套 Shell 的文件管理部分：打开目录、复制剪切粘贴、重命名、删除、看容量，都在这里完成。
 
@@ -44,13 +44,20 @@
 - 目录**恒排在最前**；容量用 3 位有效数字显示（对齐 Win10 习惯：`34.5 GB`、`256 MB`）
 - 类型文字取 Shell 描述（`SHGetFileInfoW` 的 `szTypeName`）
 - 多选：Ctrl 点选、Shift 连选；方向键上下移动并用锚点连选；自绘滚动条（点空白翻页、拖动滑块、滚轮滚动）
+- **框选（橡皮筋多选）**：在列表任意位置按住左键拖出半透明选框，命中的条目实时高亮选中；**Ctrl + 拖拽**为加选（保留原有选中），**Esc** 取消框选并还原原选中；拖到列表上 / 下边缘自动滚动；详情视图按行、首页磁贴按格子相交判定
 
 ### 操作
 - 双击打开：目录进入，文件按 Shell 方式打开
 - 复制 / 剪切 / 粘贴 / 删除 / 彻底删除 / 重命名 / 新建文件夹 / 属性，全部走 `SHFileOperationW`
 - **删除前判断回收站**：目标卷上没有 `$Recycle.Bin`（WinPE、X: 盘、FAT 分区上很常见）就按永久删除处理，并在确认框里明说「此位置没有回收站，删除后不可恢复」，不让用户误以为能还原
 - 新建文件夹 / 重命名用自绘输入框 `ZywInputBox`（模态、回车确认、ESC 取消、自动过滤 `\ / : * ? " < > |`、重名自动加序号）
-- 右键菜单：打开 / 用记事本打开 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 彻底删除 / **新建 ▸（新建文件夹 / 新建文本文档）** / 刷新 / 全选 / 属性
+- **右键菜单 = Windows 原生 Shell 菜单**（`src\fm_shellmenu.cpp`，`IContextMenu2` / `IContextMenu3` 宿主）：
+  - 选中 1 个 / 多个文件或文件夹：`IShellFolder::GetUIObjectOf(IID_IContextMenu)`，与资源管理器完全一致（打开 / 打开方式 / 发送到 / 剪切 / 复制 / 创建快捷方式 / 删除 / 重命名 / 属性，以及 7-Zip、WinRAR、杀软等已注册的 Shell 扩展和注册表静态动词）
+  - 文件夹空白处：`IShellFolder::CreateViewObject(IID_IContextMenu)`（查看 / 排序方式 / 分组依据 / 刷新 / 粘贴 / 新建 / 撤销…）
+  - 「此电脑」里选中驱动器：按驱动器根路径（`C:\`）走同一套 `GetUIObjectOf`
+  - `CMF_NORMAL | CMF_EXPLORE`（按住 Shift 右键追加 `CMF_EXTENDEDVERBS` 扩展动词）；`WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` 转发给 Shell，级联子菜单与自绘项正常显示
+  - 原生「重命名」动词在自定义宿主里不可用，命中后改走自带输入框 `FmRename`
+- **外置扩展接口**：把 DLL 放进 `<exe 目录>\extensions\`，即可在原生右键菜单**末尾**（自动补分隔线）追加自定义菜单项，详见下文「外置扩展接口」
 
 ### 快捷键
 
@@ -62,6 +69,21 @@
 | `F2` / `F5` | 重命名 / 刷新 |
 | `Ctrl+A` `Ctrl+C` `Ctrl+X` `Ctrl+V` | 全选 / 复制 / 剪切 / 粘贴 |
 | `↑` `↓` | 移动选中（配合 Ctrl / Shift 连选） |
+
+### 外置扩展接口（右键菜单）
+
+公开头文件 `src\zywfm_ext.h`（纯 C ABI，宿主与扩展之间只传 POD 结构体，C / C++ 都能写）：
+
+| 导出函数 | 必需 | 作用 |
+|---|---|---|
+| `ZywFmExtGetMenu(ctx, builder)` | 是 | 右键菜单弹出前调用；扩展用 `builder->addItem` / `addSeparator` 添加菜单项 |
+| `ZywFmExtInvoke(ctx, verb)` | 否 | 菜单项被点击时先回调；返回 `TRUE` 表示扩展已自行处理，宿主不再执行 `commandLine` |
+
+- 上下文 `ZywFmExtContext`：`target`（`BACKGROUND` 空白处 / `ITEMS` 选中项 / `DRIVES` 驱动器）、`currentDir` 当前目录、`paths` 选中项完整路径数组
+- 菜单项 `ZywFmExtItem`：`label` / `verb` / `iconPath` + `iconIndex`（可选图标）/ `flags`（默认项、置灰、勾选、单选）/ `commandLine`
+- `commandLine` 模板：`%1` = 选中项完整路径（多选时逐项各执行一次），`%d` = 当前目录
+- 宿主首次弹右键菜单时扫描 `extensions\*.dll`（按文件名排序、延迟加载）；加载失败 / 缺导出 / 回调异常只记日志并跳过，不影响主程序
+- 完整示例见 `examples\ext_demo\`（空白处「在命令提示符中打开」、选中项「复制完整路径」回调 + 「用记事本打开」命令行、驱动器「在命令提示符中进入该盘」），运行 `examples\ext_demo\build.bat` 生成 `ext_demo.dll` 后放进 `extensions\` 即可
 
 ---
 
@@ -103,11 +125,16 @@ PE 里的 `imageres.dll` 常被裁到只剩 12 KB —— 空壳、**一个图标
 ZYWFileManager.sln / .vcxproj / .filters   VS2026 工程（x64 / Win32，Debug / Release）
 build.bat                                  命令行编译脚本
 src\
-  main.cpp      入口：WinMain、命令行参数、日志实现
-  files.cpp     本体：窗口 / 绘制 / 导航 / 列表 / 菜单 / 图标 / 自绘输入框
-  util.cpp      DPI、字体挑选、路径与进程工具
-  zywpe.h       公共声明（从 ZYWPECore 裁剪）
-  theme.h       配色与尺寸常量（与 iced 版「竹影清风PE工具合集」一一对应）
+  main.cpp        入口：WinMain、命令行参数、日志实现
+  files.cpp       本体：窗口 / 绘制 / 导航 / 列表 / 框选 / 右键菜单入口 / 图标 / 自绘输入框
+  fm_shellmenu.cpp / .h   Windows 原生 Shell 右键菜单宿主（IContextMenu2/3）
+  fm_ext.cpp / .h        外置扩展宿主（加载 extensions\*.dll、追加菜单项、派发点击）
+  util.cpp        DPI、字体挑选、路径与进程工具
+  zywpe.h         公共声明（从 ZYWPECore 裁剪）
+  theme.h         配色与尺寸常量（与 iced 版「竹影清风PE工具合集」一一对应）
+  zywfm_ext.h     **外置扩展接口公开头文件**（给扩展 DLL 作者用）
+examples\
+  ext_demo\       外置扩展示例（ext_demo.cpp + build.bat）
 res\
   app.rc        版本信息资源
   app.manifest  DPI 感知 / 通用控件清单
@@ -120,7 +147,7 @@ winico\
 
 ## 四、编译
 
-环境：Visual Studio 2026（MSVC 14.51 工具集）+ Windows SDK 10.0.28000（路径写在 `build.bat` 顶部的 `VSDIR / MSVC / SDK / SDKVER`，装的位置不一样改这四行）。
+环境：Visual Studio 2026（MSVC 14.52 工具集）+ Windows SDK 10.0.28000（路径写在 `build.bat` 顶部的 `VSDIR / MSVC / SDK / SDKVER`，装的位置不一样改这四行）。
 
 ```bat
 build.bat              :: Release x64（默认）
@@ -137,11 +164,11 @@ build.bat x86 debug    :: Debug x86
 rc /nologo /fo build\obj\x64\Release\app.res /i res res\app.rc
 cl /nologo /std:c++17 /utf-8 /EHsc /W3 /MT /O2 /GF /Gy /DNDEBUG ^
    /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0600 ^
-   src\main.cpp src\files.cpp src\util.cpp ^
+   src\main.cpp src\files.cpp src\util.cpp src\fm_ext.cpp src\fm_shellmenu.cpp ^
    /Fo"build\obj\x64\Release\\" build\obj\x64\Release\app.res ^
    /Fe:"bin\x64\Release\竹影清风PE文件资源管理器.exe" ^
    user32.lib gdi32.lib comctl32.lib shell32.lib shlwapi.lib ole32.lib ^
-   advapi32.lib oleaut32.lib comdlg32.lib windowscodecs.lib uuid.lib ^
+   advapi32.lib oleaut32.lib comdlg32.lib windowscodecs.lib uuid.lib msimg32.lib ^
    /link /SUBSYSTEM:WINDOWS /MACHINE:X64 /OPT:REF /OPT:ICF
 ```
 
@@ -170,6 +197,8 @@ link /nologo /DLL /NOENTRY /MACHINE:X64 /OUT:..\..\zywico.dll winico.res
 
 **部署**：`zywico.dll` 必须和 exe 放在同一个目录，否则所有文件图标都是空的。
 
+**外置扩展**：把扩展 DLL 放进 exe 同目录的 `extensions\` 文件夹（例如 `extensions\ext_demo.dll`），重新打开右键菜单即可看到它追加的菜单项。
+
 ---
 
 ## 六、已知问题 → 已修复（2026-10-24）
@@ -182,13 +211,23 @@ link /nologo /DLL /NOENTRY /MACHINE:X64 /OUT:..\..\zywico.dll winico.res
 | 2 | 输入目录路径被判"不存在" | `FmGo` 改用 `GetFileAttributesW` 自判：目录→导航，文件→交给 Shell 打开；并支持相对当前目录的路径、`C:` 自动补 `\` |
 | 3 | 首页滚动条拖不动 | `WM_MOUSEMOVE` 拖拽分支改走 `FmScrollDims` + `sbTop`，与 `WM_LBUTTONDOWN` 一致 |
 | 4 | `WM_SIZE` 后 `top` 越界导致空白 | `WM_SIZE` 里按新的 `n/vis` 夹紧 `w->top` |
-| 5 | 首页可对驱动器删除 / 复制 / 剪切 | `FmCopyToClip` / `FmDelete` / `FmRename` / `FmRunOnSel` 全部按 `isDrive` 过滤；右键菜单对驱动器把 复制/剪切/删除/重命名 置灰，只留 打开 / 属性 |
+| 5 | 首页可对驱动器删除 / 复制 / 剪切 | `FmCopyToClip` / `FmDelete` / `FmRename` 全部按 `isDrive` 过滤（右键菜单已改为原生 Shell 菜单，驱动器由 Shell 决定可用动词） |
 
 余下的都是无功能影响的编译告警（未用参数、变量遮蔽、死函数 `FmToolY`、BOM 常量强转）。
 
 ---
 
-## 七、署名
+## 七、更新日志
+
+### 1.0.0.5
+- **框选（橡皮筋多选）**：列表里按住左键拖出半透明选框，实时选中命中项；Ctrl + 拖拽加选；拖到边缘自动滚动；Esc 取消并还原原选中
+- **原生右键菜单**：改用 Windows Shell 原生菜单（`IContextMenu2/3`），文件 / 多选 / 文件夹空白处 / 驱动器均与资源管理器一致；旧的内置右键菜单代码已全部移除
+- **外置扩展接口**：`extensions\*.dll` 即可向右键菜单追加菜单项（`src\zywfm_ext.h`，示例 `examples\ext_demo`）
+- 新增源文件 `fm_shellmenu.cpp` / `fm_ext.cpp`，链接 `msimg32.lib`（框选半透明填充用 `AlphaBlend`）；构建工具集调整为 MSVC 14.52；`build.bat` 修复编译失败时仍打印成功的 `popd` 写法
+
+---
+
+## 八、署名
 
 竹影清风制作 · FirTeam 出品（程序状态栏左下角固定显示）。
 
